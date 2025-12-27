@@ -1,0 +1,641 @@
+import os
+import time
+import threading
+from typing import List, Dict, Any, Optional
+from android.content import Intent
+from android.net import Uri
+from org.telegram.messenger import ApplicationLoader, UserConfig, MessagesController
+from org.telegram.tgnet import TLRPC
+from base_plugin import BasePlugin, MenuItemData, MenuItemType
+from client_utils import get_messages_controller, get_user_config, get_last_fragment, send_request
+from android_utils import log, run_on_ui_thread
+from ui.bulletin import BulletinHelper
+from ui.alert import AlertDialogBuilder
+from java.io import File
+
+__id__ = "chatexporttxt"
+__name__ = "Chat Export TXT"
+__description__ = "export chat in txt file"
+__author__ = "@oemvx & DeepSeek & @mihailkotovski & @mishabotov"
+__version__ = "1.0.0-RELEASE"
+__icon__ = "Vla4d_lol/8"
+__min_version__ = "11.12.1"
+
+API_BATCH_SIZE = 200
+
+TRANSLATIONS = {
+    "ru": {
+        "export_chat": "Экспорт чата в TXT",
+        "exporting": "Экспорт чата...",
+        "cancel": "Отмена",
+        "export_complete": "Экспорт завершён!",
+        "export_failed": "Ошибка экспорта",
+        "export_in_progress": "Экспорт уже выполняется",
+        "cannot_determine_chat": "Не удалось определить ID чата",
+        "loading_messages": "Загрузка сообщений из {chat}...",
+        "generating_export": "Создание экспорта для {chat}...",
+        "preparing_share": "Подготовка к отправке...",
+        "loaded_messages_progress": "Загружено {current}/{target} сообщений",
+        "loaded_messages_no_target": "Загружено {current} сообщений...",
+        "generating_txt": "Генерация TXT: {current}/{total} сообщений...",
+        "txt_header_chat": "Экспорт чата",
+        "txt_header_exported": "Экспортировано",
+        "txt_header_messages": "Сообщения",
+        "txt_footer": "Экспортировано с любовью"
+    },
+    "en": {
+        "export_chat": "Export Chat to TXT",
+        "exporting": "Exporting chat...",
+        "cancel": "Cancel",
+        "export_complete": "Export complete!",
+        "export_failed": "Export failed",
+        "export_in_progress": "Export already in progress",
+        "cannot_determine_chat": "Cannot determine chat ID",
+        "loading_messages": "Loading messages from {chat}...",
+        "generating_export": "Generating export for {chat}...",
+        "preparing_share": "Preparing to share...",
+        "loaded_messages_progress": "Loaded {current}/{target} messages",
+        "loaded_messages_no_target": "Loaded {current} messages...",
+        "generating_txt": "Generating TXT: {current}/{total} messages...",
+        "txt_header_chat": "Chat Export",
+        "txt_header_exported": "Exported",
+        "txt_header_messages": "Messages",
+        "txt_footer": "Exported with love"
+    }
+}
+
+
+class ChatExportTXTPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self.menu_item_id = None
+        self.export_in_progress = False
+        self.cancel_requested = False
+        self.current_progress_text = ""
+        self.current_progress_value = 0
+        self.progress_dialog = None
+        
+    def _t(self, key: str, **kwargs) -> str:
+        lang = "ru" if self._is_russian() else "en"
+        text = TRANSLATIONS.get(lang, {}).get(key, TRANSLATIONS["en"].get(key, key))
+        if kwargs:
+            text = text.format(**kwargs)
+        return text
+        
+    def _is_russian(self) -> bool:
+        try:
+            from org.telegram.messenger import LocaleController
+            locale_lang = LocaleController.getInstance().getCurrentLocale().getLanguage()
+            return locale_lang and str(locale_lang).lower().startswith('ru')
+        except:
+            return False
+        
+    def on_plugin_load(self):
+        try:
+            self.menu_item_id = self.add_menu_item(
+                MenuItemData(
+                    menu_type=MenuItemType.CHAT_ACTION_MENU,
+                    item_id="export_chat_txt_button",
+                    text=self._t("export_chat"),
+                    icon="msg_download",
+                    on_click=self._handle_export_click
+                )
+            )
+            log("[ChatExportTXT] Plugin loaded successfully")
+        except Exception as e:
+            log(f"[ChatExportTXT] Error loading plugin: {e}")
+            
+    def on_plugin_unload(self):
+        if self.menu_item_id:
+            self.remove_menu_item(self.menu_item_id)
+        log("[ChatExportTXT] Plugin unloaded")
+    
+    def _handle_export_click(self, context):
+        try:
+            chat = context.get("chat")
+            user = context.get("user")
+            dialog_id = context.get("dialog_id")
+            
+            if not dialog_id:
+                if chat:
+                    dialog_id = -chat.id
+                elif user:
+                    dialog_id = user.id
+                    
+            if not dialog_id:
+                BulletinHelper.show_error(self._t("cannot_determine_chat"))
+                return
+                
+            log(f"[ChatExportTXT] Export clicked for dialog_id: {dialog_id}")
+            self._start_export(dialog_id)
+            
+        except Exception as e:
+            log(f"[ChatExportTXT] Error in export click handler: {e}")
+            BulletinHelper.show_error(f"{self._t('export_failed')}: {str(e)}")
+    
+    def _start_export(self, dialog_id):
+        if self.export_in_progress:
+            BulletinHelper.show_error(self._t("export_in_progress"))
+            return
+            
+        self.export_in_progress = True
+        self.cancel_requested = False
+        
+        run_on_ui_thread(self._show_progress_dialog)
+        
+        threading.Thread(
+            target=self._export_chat_background,
+            args=(dialog_id,),
+            daemon=True
+        ).start()
+        
+    def _show_progress_dialog(self):
+        try:
+            fragment = get_last_fragment()
+            if not fragment:
+                return
+                
+            context = fragment.getParentActivity()
+            if not context:
+                return
+            
+            self.progress_dialog = AlertDialogBuilder(context, AlertDialogBuilder.ALERT_TYPE_LOADING)
+            self.progress_dialog.set_title(self._t("exporting"))
+            self.progress_dialog.set_negative_button(
+                self._t("cancel"),
+                lambda b, w: self._cancel_export()
+            )
+            self.progress_dialog.show()
+            self.progress_dialog.set_cancelable(False)
+            
+            if self.current_progress_text:
+                self.progress_dialog.set_title(self.current_progress_text)
+                self.progress_dialog.set_progress(self.current_progress_value)
+            
+        except Exception as e:
+            log(f"[ChatExportTXT] Error showing progress dialog: {e}")
+            
+    def _cancel_export(self):
+        self.cancel_requested = True
+        self._dismiss_progress_dialog()
+        
+    def _dismiss_progress_dialog(self):
+        def dismiss():
+            try:
+                if self.progress_dialog:
+                    self.progress_dialog.dismiss()
+                    self.progress_dialog = None
+            except:
+                pass
+        run_on_ui_thread(dismiss)
+        
+    def _export_chat_background(self, dialog_id: int):
+        try:
+            self._export_single_chat(dialog_id)
+                
+            if not self.cancel_requested:
+                self._dismiss_progress_dialog()
+                run_on_ui_thread(lambda: BulletinHelper.show_success(self._t("export_complete")))
+        except Exception as e:
+            log(f"[ChatExportTXT] Export error: {e}")
+            error_msg = f"{self._t('export_failed')}: {str(e)}"
+            self._dismiss_progress_dialog()
+            run_on_ui_thread(lambda msg=error_msg: BulletinHelper.show_error(msg))
+        finally:
+            self.export_in_progress = False
+            
+    def _export_single_chat(self, dialog_id: int):
+        try:
+            chat_name = self._get_chat_name(dialog_id)
+            log(f"[ChatExportTXT] Exporting chat: {chat_name} ({dialog_id})")
+            
+            self._update_progress(self._t("loading_messages", chat=chat_name), 10)
+            
+            messages = self._load_chat_messages(dialog_id)
+            
+            if self.cancel_requested:
+                return
+                
+            log(f"[ChatExportTXT] Loaded {len(messages)} messages")
+            
+            self._update_progress(self._t("generating_export", chat=chat_name), 50)
+            
+            content = self._generate_txt(dialog_id, chat_name, messages)
+            file_path = self._save_export_file(chat_name, content, "txt")
+            
+            if self.cancel_requested:
+                return
+                
+            self._update_progress(self._t("preparing_share"), 95)
+            run_on_ui_thread(lambda: self._share_export_file(file_path, "text/plain"))
+            
+        except Exception as e:
+            log(f"[ChatExportTXT] Error exporting chat {dialog_id}: {e}")
+            raise
+    
+    def _get_chat_name(self, dialog_id: int) -> str:
+        try:
+            mc = get_messages_controller()
+
+            if dialog_id > 0:
+                user = mc.getUser(dialog_id)
+                if user:
+                    name = user.first_name or ""
+                    if user.last_name:
+                        name += " " + user.last_name
+                    name = name.strip()
+
+                    if not name and hasattr(user, 'username') and user.username:
+                        name = f"@{user.username}"
+
+                    if not name:
+                        return f"User_{dialog_id}"
+
+                    return name
+            else:
+                chat = mc.getChat(-dialog_id)
+                if chat:
+                    title = getattr(chat, 'title', None)
+                    if title:
+                        return title.strip()
+                    return f"Chat_{dialog_id}"
+
+            return f"Chat_{dialog_id}"
+        except Exception as e:
+            log(f"[ChatExportTXT] Error getting chat name: {e}")
+            return f"Chat_{dialog_id}"
+    
+    def _load_chat_messages(self, dialog_id: int) -> List[Dict[str, Any]]:
+        messages = []
+        offset_id = 0
+        batch_size = API_BATCH_SIZE
+        total_count = None
+        
+        try:
+            mc = get_messages_controller()
+            input_peer = mc.getInputPeer(dialog_id)
+            
+            if not input_peer:
+                log(f"[ChatExportTXT] Cannot get input peer for dialog {dialog_id}")
+                return []
+            
+            log(f"[ChatExportTXT] Starting API fetch for dialog {dialog_id}")
+            
+            batch_count = 0
+            while True:
+                if self.cancel_requested:
+                    log("[ChatExportTXT] API fetch cancelled by user")
+                    break
+                
+                req = TLRPC.TL_messages_getHistory()
+                req.peer = input_peer
+                req.offset_id = offset_id
+                req.limit = batch_size
+                req.add_offset = 0
+                req.offset_date = 0
+                req.hash = 0
+                
+                response = self._send_request_sync(req)
+                
+                if not response or not isinstance(response, TLRPC.messages_Messages):
+                    break
+
+                if batch_count == 0 and hasattr(response, 'count'):
+                    total_count = response.count
+                    log(f"[ChatExportTXT] Total messages in chat: {total_count}")
+
+                batch = response.messages
+                batch_count += 1
+                
+                if hasattr(batch, 'size'):
+                    batch_size_count = batch.size()
+                    batch_list = [batch.get(i) for i in range(batch_size_count)]
+                else:
+                    batch_size_count = len(batch)
+                    batch_list = list(batch)
+                
+                log(f"[ChatExportTXT] Batch {batch_count}: received {batch_size_count} messages")
+                
+                if not batch or batch_size_count == 0:
+                    break
+                
+                for msg in batch_list:
+                    try:
+                        msg_dict = self._tlrpc_message_to_dict(msg)
+                        messages.append(msg_dict)
+                    except Exception as e:
+                        log(f"[ChatExportTXT] Error converting message: {e}")
+                
+                offset_id = batch_list[-1].id
+                
+                current_count = len(messages)
+                
+                if total_count and total_count > 0:
+                    progress_percent = min(int((current_count / total_count) * 100), 99)
+                    progress_text = self._t("loaded_messages_progress", current=current_count, target=total_count)
+                else:
+                    progress_percent = min(int((current_count / 10000) * 100), 99)
+                    progress_text = self._t("loaded_messages_no_target", current=current_count)
+                
+                self._update_progress(progress_text, progress_percent)
+                log(f"[ChatExportTXT] {progress_text} ({progress_percent}%)")
+                
+                time.sleep(0.1)
+            
+            messages.reverse()
+            
+            log(f"[ChatExportTXT] API fetch complete: {len(messages)} messages loaded")
+            return messages
+            
+        except Exception as e:
+            log(f"[ChatExportTXT] Error in API fetch: {e}")
+            return []
+    
+    def _send_request_sync(self, request):
+        response_received = threading.Event()
+        response_result = [None]
+        
+        def callback(response, error):
+            response_result[0] = response
+            response_received.set()
+        
+        try:
+            send_request(request, callback)
+            
+            timeout = 30
+            response_received.wait(timeout)
+            
+            return response_result[0]
+                
+        except Exception as e:
+            log(f"[ChatExportTXT] Error sending request: {e}")
+            return None
+    
+    def _tlrpc_message_to_dict(self, msg: TLRPC.Message) -> Dict[str, Any]:
+        try:
+            result = {
+                "id": msg.id,
+                "date": msg.date,
+                "text": msg.message or "",
+                "out": msg.out,
+            }
+            
+            if hasattr(msg, 'from_id') and msg.from_id:
+                if hasattr(msg.from_id, 'user_id'):
+                    result["from_id"] = msg.from_id.user_id
+                elif hasattr(msg.from_id, 'channel_id'):
+                    result["from_id"] = -msg.from_id.channel_id
+            elif hasattr(msg, 'peer_id') and msg.peer_id:
+                if hasattr(msg.peer_id, 'user_id'):
+                    result["from_id"] = msg.peer_id.user_id
+            
+            return result
+            
+        except Exception as e:
+            log(f"[ChatExportTXT] Error converting TLRPC message: {e}")
+            return {
+                "id": 0,
+                "date": int(time.time()),
+                "text": "[Error converting message]",
+                "out": False
+            }
+    
+    def _get_sender_name(self, user_id: int) -> str:
+        try:
+            if user_id == 0:
+                return "Unknown"
+
+            mc = get_messages_controller()
+
+            if user_id > 0:
+                user = mc.getUser(user_id)
+                if user:
+                    name = user.first_name or ""
+                    if user.last_name:
+                        name += " " + user.last_name
+                    name = name.strip()
+
+                    if not name and hasattr(user, 'username') and user.username:
+                        name = f"@{user.username}"
+
+                    if not name:
+                        return f"User {user_id}"
+
+                    return name
+            else:
+                chat = mc.getChat(-user_id)
+                if chat:
+                    title = getattr(chat, 'title', None)
+                    if title:
+                        return title.strip()
+                    return f"Chat {user_id}"
+
+            return f"User {user_id}"
+        except Exception as e:
+            log(f"[ChatExportTXT] Error getting sender name for {user_id}: {e}")
+            return f"User {user_id}"
+        
+    def _generate_txt(self, dialog_id: int, chat_name: str, messages: List[Any]) -> str:
+        export_date = time.strftime("%Y-%m-%d %H:%M:%S")
+        current_user_id = get_user_config().getClientUserId()
+        
+        txt_parts = []
+        
+        txt_parts.append(f"{self._t('txt_header_chat')}: {chat_name}\n")
+        txt_parts.append(f"{self._t('txt_header_exported')}: {export_date}\n")
+        txt_parts.append(f"{self._t('txt_header_messages')}: {len(messages)}\n")
+        txt_parts.append("=" * 50 + "\n\n")
+        
+        if not messages:
+            txt_parts.append("No messages available for export.\n")
+        else:
+            last_date = None
+            msg_count = 0
+            progress_interval = 1000 if len(messages) > 3000 else 500
+            
+            for msg in messages:
+                if self.cancel_requested:
+                    log("[ChatExportTXT] TXT generation cancelled by user")
+                    break
+                    
+                msg_date = time.strftime("%Y-%m-%d", time.localtime(msg.get("date", 0)))
+                
+                if last_date != msg_date:
+                    txt_parts.append(f"\n--- {msg_date} ---\n\n")
+                    last_date = msg_date
+                
+                timestamp = time.strftime("%H:%M:%S", time.localtime(msg.get("date", 0)))
+                is_outgoing = msg.get("out", False) or msg.get("from_id") == current_user_id
+                
+                if is_outgoing:
+                    sender = "You"
+                else:
+                    sender = self._get_sender_name(msg.get("from_id", 0))
+                
+                txt_parts.append(f"[{timestamp}] {sender}: ")
+                
+                message_text = msg.get("text", "")
+                if message_text:
+                    txt_parts.append(message_text)
+                else:
+                    txt_parts.append("[No text]")
+                
+                txt_parts.append("\n")
+                
+                msg_count += 1
+                if msg_count % progress_interval == 0:
+                    progress_percent = 50 + int((msg_count / len(messages)) * 40)
+                    self._update_progress(self._t("generating_txt", current=msg_count, total=len(messages)), progress_percent)
+        
+        txt_parts.append("\n" + "=" * 50 + "\n")
+        txt_parts.append(f"{self._t('txt_footer')}\n")
+        
+        return "".join(txt_parts)
+        
+    def _save_export_file(self, chat_name: str, content: str, extension: str) -> str:
+        try:
+            base_dir = ApplicationLoader.getFilesDirFixed()
+            export_dir = File(base_dir, "ChatExports")
+            
+            if not export_dir.exists():
+                success = export_dir.mkdirs()
+                log(f"[ChatExportTXT] Created export directory: {success}")
+                
+            timestamp = int(time.time())
+            safe_name = "".join(c for c in chat_name if c.isalnum() or c in (' ', '-', '_')).rstrip()[:50]
+            filename = f"chat_export_{safe_name}_{timestamp}.{extension}"
+            
+            file_path = File(export_dir, filename)
+            absolute_path = file_path.getAbsolutePath()
+            
+            log(f"[ChatExportTXT] Writing to file: {absolute_path}")
+            
+            # Ensure directory exists
+            parent_dir = file_path.getParentFile()
+            if not parent_dir.exists():
+                parent_dir.mkdirs()
+            
+            with open(absolute_path, 'w', encoding='utf-8') as f:
+                f.write(content)
+                
+            # Verify file was written
+            if os.path.exists(absolute_path):
+                file_size = os.path.getsize(absolute_path)
+                log(f"[ChatExportTXT] Successfully saved export to: {absolute_path} (size: {file_size} bytes)")
+            else:
+                log(f"[ChatExportTXT] ERROR: File was not created: {absolute_path}")
+                raise Exception("File was not created")
+                
+            return absolute_path
+            
+        except Exception as e:
+            log(f"[ChatExportTXT] Error saving export file: {e}")
+            import traceback
+            log(f"[ChatExportTXT] Traceback: {traceback.format_exc()}")
+            raise
+            
+    def _share_export_file(self, file_path: str, mime_type: str):
+        try:
+            fragment = get_last_fragment()
+            if not fragment:
+                BulletinHelper.show_error("Cannot access activity")
+                return
+                
+            context = fragment.getParentActivity()
+            if not context:
+                return
+            
+            from android.os import Environment
+            from androidx.core.content import FileProvider
+            import shutil
+            
+            # Check if source file exists
+            if not os.path.exists(file_path):
+                log(f"[ChatExportTXT] Source file does not exist: {file_path}")
+                BulletinHelper.show_error("Export file not found")
+                return
+            
+            source_file = File(file_path)
+            filename = source_file.getName()
+            
+            # Copy to downloads directory
+            download_dir = Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS
+            )
+            exteragram_dir = File(download_dir, "exteraGram")
+            
+            if not exteragram_dir.exists():
+                success = exteragram_dir.mkdirs()
+                log(f"[ChatExportTXT] Created exteraGram directory: {success}")
+            
+            dest_file = File(exteragram_dir, filename)
+            
+            try:
+                shutil.copy2(file_path, dest_file.getAbsolutePath())
+                log(f"[ChatExportTXT] Copied export to: {dest_file.getAbsolutePath()}")
+            except Exception as copy_error:
+                log(f"[ChatExportTXT] Error copying file: {copy_error}")
+                # Try to share the original file instead
+                dest_file = source_file
+            
+            # Check if destination file exists
+            if not dest_file.exists():
+                log(f"[ChatExportTXT] Destination file does not exist: {dest_file.getAbsolutePath()}")
+                BulletinHelper.show_error("Failed to prepare file for sharing")
+                return
+            
+            # Create share intent
+            authority = ApplicationLoader.getApplicationId() + ".provider"
+            uri = FileProvider.getUriForFile(context, authority, dest_file)
+            
+            intent = Intent(Intent.ACTION_SEND)
+            intent.setType(mime_type)
+            intent.putExtra(Intent.EXTRA_STREAM, uri)
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            
+            chooser = Intent.createChooser(intent, self._t("export_chat"))
+            
+            context.startActivity(chooser)
+            
+            success_msg = f"Export saved to Download/exteraGram/{filename}"
+            BulletinHelper.show_success(success_msg)
+            
+            # Cleanup temp file after delay
+            threading.Thread(
+                target=lambda: self._cleanup_temp_file(file_path, 30),
+                daemon=True
+            ).start()
+            
+        except Exception as e:
+            log(f"[ChatExportTXT] Error sharing file: {e}")
+            import traceback
+            log(f"[ChatExportTXT] Traceback: {traceback.format_exc()}")
+            BulletinHelper.show_error(f"Share error: {str(e)}")
+            
+    def _cleanup_temp_file(self, file_path: str, delay_seconds: int):
+        try:
+            time.sleep(delay_seconds)
+            
+            if os.path.exists(file_path):
+                os.remove(file_path)
+                log(f"[ChatExportTXT] Deleted temp file: {file_path}")
+                
+        except Exception as e:
+            log(f"[ChatExportTXT] Temp file cleanup error: {e}")
+            
+    def _update_progress(self, message: str, progress: int = 0):
+        self.current_progress_text = message
+        self.current_progress_value = progress
+        
+        def update():
+            try:
+                if self.progress_dialog:
+                    self.progress_dialog.set_title(message)
+                    self.progress_dialog.set_progress(progress)
+                    
+            except Exception as e:
+                log(f"[ChatExportTXT] Error updating progress: {e}")
+        run_on_ui_thread(update)
+
+
+plugin = ChatExportTXTPlugin()
